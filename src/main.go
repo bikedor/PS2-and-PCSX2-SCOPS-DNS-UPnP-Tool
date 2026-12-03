@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	version  = "V8.23"
+	version  = "V8.24"
 	serverIP = "38.49.212.120"
 	lobbyTCP = 40000
 	relayUDP = 45000
@@ -994,6 +994,173 @@ func sendOpenFlag() bool {
 	return err == nil
 }
 
+// --- port check (V8.24) ---
+// Can this network reach every port of the SCOPS server? TCP: open and close a connection to each port the game
+// uses (nothing is sent). UDP: one DNS question to 53, and {"op":"upnp_probe",...,"port":0} to the relay on 45000,
+// which the server answers with "bad-port" and starts nothing. Same checks and wording as the Windows window.
+
+type portResult struct {
+	Port int
+	Name string
+	OK   bool
+	Why  string
+}
+
+var portCheckTCP = []struct {
+	port int
+	name string
+}{{80, "game setup"}, {443, "DNAS"}, {40000, "login"}, {40005, "lobby"}, {44001, "proxy"}, {44002, "ladder"}}
+
+// Test knobs (players never set these): SCOPS_PORTCHECK_HOST, SCOPS_PORTCHECK_DNS_PORT, SCOPS_PORTCHECK_SEC.
+func portCheckHost() string {
+	if h := os.Getenv("SCOPS_PORTCHECK_HOST"); h != "" {
+		return h
+	}
+	return serverIP
+}
+
+func portCheckDNSPort() int {
+	if v, err := strconv.Atoi(os.Getenv("SCOPS_PORTCHECK_DNS_PORT")); err == nil && v > 0 {
+		return v
+	}
+	return 53
+}
+
+func portCheckTimeout() time.Duration {
+	if v, err := strconv.ParseFloat(os.Getenv("SCOPS_PORTCHECK_SEC"), 64); err == nil && v > 0 {
+		return time.Duration(v * float64(time.Second))
+	}
+	return 5 * time.Second
+}
+
+func udpPortChecks(host string, dnsPort int, timeout time.Duration) (dnsOK, dnsHijack, relayOK bool) {
+	c, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		return false, false, false
+	}
+	defer c.Close()
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false, false, false
+	}
+	q := dnsQuery("gsconnect.ubisoft.com", 1, 1)
+	relayQ := []byte(`{"op":"upnp_probe","id":"portcheck","port":0}`)
+	send := func() {
+		_, _ = c.WriteToUDP(q, &net.UDPAddr{IP: ip, Port: dnsPort})
+		_, _ = c.WriteToUDP(relayQ, &net.UDPAddr{IP: ip, Port: relayUDP})
+	}
+	start := time.Now()
+	send()
+	sent := 1
+	buf := make([]byte, 2048)
+	for time.Since(start) < timeout && !(dnsOK && relayOK) {
+		_ = c.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+		n, from, err := c.ReadFromUDP(buf)
+		if err == nil && from != nil && from.IP.Equal(ip) {
+			if from.Port == dnsPort && n >= 12 && bytes.Equal(buf[:2], q[:2]) {
+				// A hijacking network can answer in the server's name; only an answer that points the game
+				// name at the SCOPS server is really the SCOPS DNS.
+				if buf[3]&0xF == 0 && contains(aRecords(buf[:n]), serverIP) {
+					dnsOK = true
+				} else {
+					dnsHijack = true
+				}
+			} else if from.Port == relayUDP && bytes.Contains(buf[:n], []byte("upnp_probe_reply")) {
+				relayOK = true
+			}
+		}
+		age := time.Since(start)
+		if (sent == 1 && age >= 1500*time.Millisecond) || (sent == 2 && age >= 3*time.Second) {
+			send()
+			sent++
+		}
+	}
+	return dnsOK, dnsHijack, relayOK
+}
+
+// checkPorts returns the state (ok / warn / bad), a one-line verdict and the per-port lines.
+func checkPorts() (string, string, []string) {
+	host := portCheckHost()
+	timeout := portCheckTimeout()
+	res := make([]portResult, len(portCheckTCP))
+	var wg sync.WaitGroup
+	for i, t := range portCheckTCP {
+		wg.Add(1)
+		go func(i, port int, name string) {
+			defer wg.Done()
+			r := portResult{Port: port, Name: name}
+			conn, err := net.DialTimeout("tcp4", net.JoinHostPort(host, strconv.Itoa(port)), timeout)
+			switch {
+			case err == nil:
+				conn.Close()
+				r.OK = true
+			case errors.Is(err, syscall.ECONNREFUSED):
+				r.Why = "refused"
+			default:
+				r.Why = "blocked"
+			}
+			res[i] = r
+		}(i, t.port, t.name)
+	}
+	var dnsOK, dnsHijack, relayOK bool
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		dnsOK, dnsHijack, relayOK = udpPortChecks(host, portCheckDNSPort(), timeout)
+	}()
+	wg.Wait()
+
+	var lines, bad []string
+	tcpOK, tcpBad, refused, lobbyOK := 0, 0, 0, 0
+	for _, r := range res {
+		if r.OK {
+			tcpOK++
+			if r.Port != 80 && r.Port != 443 {
+				lobbyOK++
+			}
+			lines = append(lines, fmt.Sprintf("  TCP %-5d %-11s ok", r.Port, r.Name))
+			continue
+		}
+		tcpBad++
+		why := "no answer (blocked on the way)"
+		if r.Why == "refused" {
+			refused++
+			why = "refused (port closed)"
+		}
+		lines = append(lines, fmt.Sprintf("  TCP %-5d %-11s %s", r.Port, r.Name, why))
+		bad = append(bad, fmt.Sprintf("TCP %d", r.Port))
+	}
+	if dnsOK {
+		lines = append(lines, "  UDP 53    SCOPS DNS   ok")
+	} else if dnsHijack {
+		lines = append(lines, "  UDP 53    SCOPS DNS   wrong answer (DNS hijack)")
+	} else {
+		lines = append(lines, "  UDP 53    SCOPS DNS   no answer")
+	}
+	if relayOK {
+		lines = append(lines, "  UDP 45000 relay       ok")
+	} else {
+		lines = append(lines, "  UDP 45000 relay       no answer")
+		bad = append(bad, "UDP 45000")
+	}
+	var state, head string
+	switch {
+	case tcpOK == 0 && !dnsOK && !relayOK:
+		state, head = "bad", "Ports: could not reach the SCOPS server at all. Check this computer is online. If it is, the server may be down: ask in the Discord."
+	case len(bad) == 0 && dnsOK:
+		state, head = "ok", "Ports: all SCOPS server ports are reachable from this network."
+	case len(bad) == 0 && dnsHijack:
+		state, head = "warn", "Ports: all game ports are reachable, but this network changes DNS answers: see Check DNS (local DNS fixes that)."
+	case len(bad) == 0:
+		state, head = "warn", "Ports: all game ports are reachable. Only the SCOPS DNS did not answer: see Check DNS (local DNS fixes that)."
+	case tcpBad > 0 && refused == tcpBad && relayOK && lobbyOK > 0:
+		state, head = "warn", "Ports: the server answered, but part of it is not running ("+strings.Join(bad, ", ")+"). Not your network: tell us in the Discord."
+	default:
+		state, head = "bad", "Ports: this network blocks "+strings.Join(bad, ", ")+". Try a phone hotspot or a VPN. If it works there, this network blocks the game."
+	}
+	return state, head, lines
+}
+
 // --- running service ---
 
 type service struct {
@@ -1742,7 +1909,7 @@ const page = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>SCOPS V8.23 - Splinter Cell Chaos Theory</title>
+<title>SCOPS V8.24 - Splinter Cell Chaos Theory</title>
 <style>
   body { font: 15px/1.45 system-ui, sans-serif; background:#1b1e24; color:#e8e6e3; margin:0; }
   header { background:#11141a; padding:14px 20px; border-bottom:1px solid #2c313c; }
@@ -1763,7 +1930,7 @@ const page = `<!doctype html>
 </head>
 <body>
 <header>
-  <h1>SCOPS V8.23 - Splinter Cell Chaos Theory</h1>
+  <h1>SCOPS V8.24 - Splinter Cell Chaos Theory</h1>
   <div class="sub">Mac / Linux. No extra software. SCOPS server 38.49.212.120. This computer: <span id="myip">…</span></div>
 </header>
 <main>
@@ -1773,8 +1940,11 @@ const page = `<!doctype html>
     <div class="row">
       <button id="check">Check DNS</button>
       <button class="ghost" id="copyip">Copy this computer's address</button>
+      <button class="ghost" id="ports">Check ports</button>
     </div>
     <pre id="dnsout">Not checked yet.</pre>
+    <p class="muted" id="porthead">Ports: checking the SCOPS server…</p>
+    <pre id="portout"></pre>
   </section>
   <section class="card">
     <strong>Hosting</strong>
@@ -1872,6 +2042,19 @@ $('router').onclick = async () => {
   if (r.url) window.open(r.url, '_blank');
 };
 $('stop').onclick = async () => { await api('/api/stop'); refresh(); };
+async function checkPorts(){
+  $('ports').disabled = true; $('porthead').className = 'muted';
+  $('porthead').textContent = 'Ports: checking the SCOPS server (about 5 seconds)…';
+  try {
+    const r = await api('/api/ports');
+    $('porthead').textContent = r.head || '';
+    $('porthead').className = r.state === 'ok' ? 'ok' : (r.state === 'warn' ? 'warn' : 'bad');
+    $('portout').textContent = (r.lines || []).join('\n');
+  } catch (e) { $('porthead').textContent = 'Ports: the check could not run.'; $('porthead').className = 'bad'; }
+  $('ports').disabled = false;
+}
+$('ports').onclick = checkPorts;
+checkPorts();
 refresh(); setInterval(refresh, 3000);
 </script>
 </body>
@@ -1953,6 +2136,17 @@ func routerGuide() (string, string) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--check-ports" {
+		state, head, lines := checkPorts()
+		fmt.Println(head)
+		for _, l := range lines {
+			fmt.Println(l)
+		}
+		if state == "bad" {
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "--close-firewall" {
 		fmt.Println(closeDNSFirewall())
 		if line := closeGameFirewall(); line != "" {
@@ -1997,6 +2191,17 @@ func main() {
 		}
 		ok, lines := detectHijack()
 		writeJSON(w, 200, map[string]any{"ok": ok, "out": strings.Join(lines, "\n")})
+	})
+	mux.HandleFunc("/api/ports", func(w http.ResponseWriter, r *http.Request) {
+		if !allowed(w, r) {
+			return
+		}
+		state, head, lines := checkPorts()
+		svc.addLog(head)
+		for _, l := range lines {
+			svc.addLog(l)
+		}
+		writeJSON(w, 200, map[string]any{"state": state, "head": head, "lines": lines})
 	})
 	mux.HandleFunc("/api/find", func(w http.ResponseWriter, r *http.Request) {
 		if !allowed(w, r) {

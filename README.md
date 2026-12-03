@@ -1,4 +1,4 @@
-# SCOPS (scopsDNS) - Windows V8.20, Mac / Linux V8.23
+# SCOPS (scopsDNS) V8.24 - Windows, Mac and Linux
 
 Helper for Splinter Cell Chaos Theory PS2 online (SCOPS). It checks that your network lets the PS2 reach the SCOPS DNS
 (38.49.212.120), can run a local DNS if your network blocks it, and can open your router's ports with UPnP when you host.
@@ -16,18 +16,25 @@ Unzip the whole folder first (keep `bin` next to the launchers).
 4. Leave the window open while you host; closing it removes the forwards. Turn any VPN off while hosting.
 5. Send a screenshot of the window after the **Router test** line appears - it helps us.
 
+## Can't connect? Check ports
+The window checks the SCOPS server's ports when it opens (press **Check ports** to run it again). It tells you if
+this network blocks the game (for example school, work or hotel Wi-Fi), changes DNS answers, or if the server is down.
+If it says the network blocks ports, try a phone hotspot or a VPN. Press **Log** and **Copy all** to paste the result in Discord.
+Mac/Linux terminal: `./bin/scops-linux-amd64 --check-ports` (or the file for your computer in `bin`).
+
 Undo firewall rules: **Remove firewall rules.bat**.
 
 ## Mac and Linux (no Python)
 - **Mac:** right-click **SCOPS-Mac.command** -> **Open**. See `README_MAC.txt`.
 - **Linux:** `chmod +x SCOPS-Linux.sh` then `./SCOPS-Linux.sh`.
-A browser window opens (title says SCOPS V8.23). Your password is only for port 53. Leave the terminal open.
+A browser window opens (title says SCOPS V8.24). Your password is only for port 53. Leave the terminal open.
 Remove firewall rules: `sudo ./start_scopsDNS.sh --close-firewall`. Source: `src/main.go` (build notes in `src/BUILD.txt`).
 
 ## What it does and what it sends (safety)
 - No installer, no downloads, no registry or startup changes, no accounts. Everything runs from this folder.
 - It talks to: the SCOPS server (38.49.212.120) for the DNS test and, if your router has a public address, one small
-  "UPnP open" hint; public resolvers 1.1.1.1 / 8.8.8.8 / 9.9.9.9 to test for DNS hijacking; and your own router (UPnP).
+  "UPnP open" hint; the port check (opens and closes a connection to each SCOPS port, sends one DNS question and one
+  tiny relay message); public resolvers 1.1.1.1 / 8.8.8.8 / 9.9.9.9 to test for DNS hijacking; and your own router (UPnP).
   It does not send files, passwords, usernames or browsing data. Logs stay in this folder.
 - Windows asks for administrator permission (UAC) only to add or remove the firewall rules named `scopsDNS-*`.
   Mac/Linux ask for your password only so local DNS can use port 53. Say no and the rest still works.

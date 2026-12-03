@@ -14,7 +14,7 @@ Mac
    and press Return. Open it again.
 3. Type your Mac password when asked (nothing appears while you type). That is only so local DNS
    can use port 53. You do not install anything.
-4. A browser window opens: SCOPS V8.23. If it does not, the Terminal prints the address.
+4. A browser window opens: SCOPS V8.24. If it does not, the Terminal prints the address.
    Paste that whole address into the browser (it has a key at the end). Leave the Terminal open.
    Closing it removes any forwards this window added.
 
@@ -26,7 +26,7 @@ Linux
    the terminal printed. Leave the terminal open.
 
 Windows
-Double-click SCOPS.exe. That window still says SCOPS V8.20. Do not use the Mac or Linux file on Windows.
+Double-click SCOPS.exe. That window also says SCOPS V8.24. Do not use the Mac or Linux file on Windows.
 
 Playing (everyone)
 - Press Check DNS.

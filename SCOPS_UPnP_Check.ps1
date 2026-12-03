@@ -1,4 +1,4 @@
-# SCOPS_UPnP_Check.ps1 - Splinter Cell Chaos Theory (PS2 / PCSX2) host helper with a window. V8.20
+# SCOPS_UPnP_Check.ps1 - Splinter Cell Chaos Theory (PS2 / PCSX2) host helper with a window. V8.24
 # Asks for the PS2 address, checks whether the router on this network supports UPnP, and if it does,
 # opens the host ports (UDP 3658 and 10070-10080) to that address while the window stays open.
 # After each add it reads the mapping back. Green (and the open hint to the SCOPS server) only when
@@ -614,7 +614,7 @@ function Invoke-Check([string]$ps2) {
 
 # ---------------------------------------------------------------- the window
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "SCOPS V8.20 - Splinter Cell Chaos Theory"
+$form.Text = "SCOPS V8.24 - Splinter Cell Chaos Theory"
 $form.ClientSize = New-Object System.Drawing.Size(560, 640)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
@@ -904,7 +904,7 @@ function Get-ScopsReport {
     $routerName = ""
     if ($script:Brand) { $routerName = "$($script:Brand.Name) $($script:Brand.Model)".Trim() } elseif ($script:RouterInfo) { $routerName = $script:RouterInfo }
     $L = New-Object System.Collections.Generic.List[string]
-    $L.Add("=== SCOPS log (V8.20) ===")
+    $L.Add("=== SCOPS log (V8.24) ===")
     $L.Add("Time:      " + (Get-Date -Format "yyyy-MM-dd HH:mm:ss zzz"))
     $L.Add("Windows:   $os, PowerShell $($PSVersionTable.PSVersion)")
     $L.Add("DNS tool:  $mode, $alive, mode=$($script:DnsMode), tries=$($script:DnsTries)")
@@ -913,6 +913,9 @@ function Get-ScopsReport {
     $L.Add("Result:    [$($script:DnsState)] $($dnsHead.Text)")
     $L.Add("           $($dnsAddr.Text)")
     $L.Add("           $($dnsDetail.Text)")
+    $L.Add("")
+    $L.Add("--- Ports ---")
+    foreach ($x in @($script:PortLines)) { $L.Add($x) }
     $L.Add("")
     $L.Add("--- Network cards (picked: $($nicBox.Text)) ---")
     foreach ($a in @($script:PcAdapters)) {
@@ -2195,7 +2198,192 @@ $dnsBtn.Add_Click({
     $script:DnsRead = New-Object System.IO.StreamReader($fs)
     Write-ScopsLog "local DNS started pid $($proc.Id)"
 })
+# ---- Port check (V8.24): can this network reach every port of the SCOPS server? ---------------------------------
+# TCP: opens (and closes) a connection to each port the game uses. Nothing is sent on them.
+# UDP: one DNS question to port 53, and one small {"op":"upnp_probe",...,"port":0} to the relay on 45000. The server
+# answers that with "bad-port" and starts nothing, so the answer only proves UDP gets there and back.
+# Runs once when the window opens and again on "Check ports". The result goes in the Log report for Discord.
+$script:PortHost = "38.49.212.120"
+$script:PortTcpList = @(
+    @{ P = 80;    N = "game setup" },
+    @{ P = 443;   N = "DNAS" },
+    @{ P = 40000; N = "login" },
+    @{ P = 40005; N = "lobby" },
+    @{ P = 44001; N = "proxy" },
+    @{ P = 44002; N = "ladder" }
+)
+$script:PortCheck = $null
+$script:PortState = "none"
+$script:PortLines = @("Not run yet.")
+
+$rowY = $close.Top
+foreach ($ctl in @($form.Controls)) { if ($ctl.Top -ge $rowY) { $ctl.Top += 40 } }
+$form.ClientSize = New-Object System.Drawing.Size($form.ClientSize.Width, ($form.ClientSize.Height + 40))
+$portBtn = New-Object System.Windows.Forms.Button
+$portBtn.Text = "Check ports"
+$portBtn.Location = New-Object System.Drawing.Point(16, $rowY)
+$portBtn.Size = New-Object System.Drawing.Size(120, 32)
+$form.Controls.Add($portBtn)
+$portLbl = New-Object System.Windows.Forms.Label
+$portLbl.Text = "Ports: not checked yet."
+$portLbl.UseMnemonic = $false
+$portLbl.ForeColor = [System.Drawing.Color]::DimGray
+$portLbl.Location = New-Object System.Drawing.Point(144, ($rowY + 1))
+$portLbl.Size = New-Object System.Drawing.Size(400, 34)
+$form.Controls.Add($portLbl)
+$tip.SetToolTip($portBtn, "Checks that this network can reach every port of the SCOPS server. The result is also in the Log.")
+
+function New-ScopsDnsQuery([string]$name) {
+    $id = New-Object byte[] 2
+    (New-Object System.Random).NextBytes($id)
+    $q = New-Object System.Collections.Generic.List[byte]
+    $q.AddRange($id)
+    $q.AddRange([byte[]](1, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+    foreach ($label in $name.Split('.')) {
+        $b = [System.Text.Encoding]::ASCII.GetBytes($label)
+        $q.Add([byte]$b.Length)
+        $q.AddRange($b)
+    }
+    $q.AddRange([byte[]](0, 0, 1, 0, 1))
+    return ,$q.ToArray()
+}
+
+function Test-HasScopsIp([byte[]]$d) {
+    for ($i = 12; $i -le $d.Length - 4; $i++) {
+        if ($d[$i] -eq 38 -and $d[$i + 1] -eq 49 -and $d[$i + 2] -eq 212 -and $d[$i + 3] -eq 120) { return $true }
+    }
+    return $false
+}
+
+function Get-SocketCode($err) {
+    $ex = $err.Exception
+    while ($ex.InnerException) { $ex = $ex.InnerException }
+    if ($ex -is [System.Net.Sockets.SocketException]) { return [string]$ex.SocketErrorCode }
+    return "error"
+}
+
+function Send-PortProbes {
+    $pc = $script:PortCheck
+    if (-not $pc -or -not $pc.Udp) { return }
+    try { [void]$pc.Udp.Send($pc.DnsQ, $pc.DnsQ.Length, $script:PortHost, 53) } catch {}
+    try { [void]$pc.Udp.Send($pc.RelayQ, $pc.RelayQ.Length, $script:PortHost, 45000) } catch {}
+    $pc.Sent++
+}
+
+function Start-PortCheck {
+    if ($script:PortCheck) { return }
+    $pc = @{ Start = Get-Date; Tcp = @(); DnsOk = $false; DnsHijack = $false; RelayOk = $false; Sent = 0; Udp = $null }
+    foreach ($t in $script:PortTcpList) {
+        $c = New-Object System.Net.Sockets.TcpClient
+        $e = @{ P = $t.P; N = $t.N; C = $c; Ar = $null; Ok = $null; Why = "" }
+        try { $e.Ar = $c.BeginConnect($script:PortHost, $t.P, $null, $null) } catch { $e.Ok = $false; $e.Why = Get-SocketCode $_ }
+        $pc.Tcp += $e
+    }
+    $pc.DnsQ = New-ScopsDnsQuery "gsconnect.ubisoft.com"
+    $pc.RelayQ = [System.Text.Encoding]::ASCII.GetBytes('{"op":"upnp_probe","id":"portcheck","port":0}')
+    try { $pc.Udp = New-Object System.Net.Sockets.UdpClient(0) } catch { $pc.Udp = $null }
+    $script:PortCheck = $pc
+    Send-PortProbes
+    $portBtn.Enabled = $false
+    $portLbl.ForeColor = [System.Drawing.Color]::DimGray
+    $portLbl.Text = "Ports: checking the SCOPS server (about 5 seconds)..."
+    Write-ScopsLog "port check started"
+    $script:PortTimer.Start()
+}
+
+function Show-PortResult($pc) {
+    $lines = New-Object System.Collections.Generic.List[string]
+    $bad = @()
+    foreach ($e in $pc.Tcp) {
+        if ($e.Ok) { $lines.Add(("  TCP {0,-5} {1,-11} ok" -f $e.P, $e.N)); continue }
+        $why = "no answer (blocked on the way)"
+        if ($e.Why -eq "ConnectionRefused") { $why = "refused (port closed)" }
+        $lines.Add(("  TCP {0,-5} {1,-11} {2}" -f $e.P, $e.N, $why))
+        $bad += "TCP $($e.P)"
+    }
+    if ($pc.DnsOk) { $lines.Add("  UDP 53    SCOPS DNS   ok") }
+    elseif ($pc.DnsHijack) { $lines.Add("  UDP 53    SCOPS DNS   wrong answer (DNS hijack)") }
+    else { $lines.Add("  UDP 53    SCOPS DNS   no answer") }
+    if ($pc.RelayOk) { $lines.Add("  UDP 45000 relay       ok") } else { $lines.Add("  UDP 45000 relay       no answer"); $bad += "UDP 45000" }
+    $tcpOk = @($pc.Tcp | Where-Object { $_.Ok }).Count
+    $tcpBad = @($pc.Tcp | Where-Object { -not $_.Ok })
+    $refused = @($tcpBad | Where-Object { $_.Why -eq "ConnectionRefused" }).Count
+    $lobbyOk = @($pc.Tcp | Where-Object { $_.Ok -and $_.P -ne 80 -and $_.P -ne 443 }).Count
+    if ($tcpOk -eq 0 -and -not $pc.DnsOk -and -not $pc.RelayOk) {
+        $state = "bad"; $head = "Ports: could not reach the SCOPS server at all. Check this PC is online. If it is, the server may be down: ask in the Discord."
+    } elseif ($bad.Count -eq 0 -and $pc.DnsOk) {
+        $state = "ok"; $head = "Ports: all SCOPS server ports are reachable from this network."
+    } elseif ($bad.Count -eq 0 -and $pc.DnsHijack) {
+        $state = "warn"; $head = "Ports: all game ports are reachable, but this network changes DNS answers: see DNS above (local DNS fixes that)."
+    } elseif ($bad.Count -eq 0) {
+        $state = "warn"; $head = "Ports: all game ports are reachable. Only the SCOPS DNS did not answer: see DNS above (local DNS fixes that)."
+    } elseif ($tcpBad.Count -gt 0 -and $refused -eq $tcpBad.Count -and $pc.RelayOk -and $lobbyOk -gt 0) {
+        $state = "warn"; $head = "Ports: the server answered, but part of it is not running ($($bad -join ', ')). Not your network: tell us in the Discord."
+    } else {
+        $state = "bad"; $head = "Ports: this network blocks $($bad -join ', '). Try a phone hotspot or a VPN. If it works there, this network blocks the game."
+    }
+    $script:PortState = $state
+    $script:PortLines = @($head) + @($lines)
+    $portLbl.Text = $head
+    $portLbl.ForeColor = switch ($state) {
+        "ok"    { [System.Drawing.Color]::FromArgb(46, 140, 60) }
+        "warn"  { [System.Drawing.Color]::FromArgb(176, 112, 0) }
+        default { [System.Drawing.Color]::FromArgb(190, 30, 40) }
+    }
+    $tip.SetToolTip($portLbl, ($script:PortLines -join "`r`n"))
+    foreach ($x in $script:PortLines) { Write-ScopsLog "port check: $x" }
+    $portBtn.Enabled = $true
+}
+
+function Update-PortCheck {
+    $pc = $script:PortCheck
+    if (-not $pc) { $script:PortTimer.Stop(); return }
+    $age = ((Get-Date) - $pc.Start).TotalSeconds
+    foreach ($e in $pc.Tcp) {
+        if ($null -ne $e.Ok -or -not $e.Ar) { continue }
+        if ($e.Ar.IsCompleted) {
+            try { $e.C.EndConnect($e.Ar); $e.Ok = $true } catch { $e.Ok = $false; $e.Why = Get-SocketCode $_ }
+        }
+    }
+    if ($pc.Udp) {
+        for ($i = 0; $i -lt 20; $i++) {
+            $n = 0
+            try { $n = $pc.Udp.Available } catch { $n = 0 }
+            if ($n -le 0) { break }
+            try {
+                $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
+                $d = $pc.Udp.Receive([ref]$ep)
+                if ($ep.Address.ToString() -eq $script:PortHost) {
+                    if ($ep.Port -eq 53 -and $d.Length -ge 12 -and $d[0] -eq $pc.DnsQ[0] -and $d[1] -eq $pc.DnsQ[1]) {
+                        # A hijacking network can answer in the server's name; only an answer that points the game
+                        # name at the SCOPS server (38.49.212.120) is really the SCOPS DNS.
+                        if (($d[3] -band 15) -eq 0 -and (Test-HasScopsIp $d)) { $pc.DnsOk = $true } else { $pc.DnsHijack = $true }
+                    }
+                    elseif ($ep.Port -eq 45000 -and [System.Text.Encoding]::ASCII.GetString($d).Contains("upnp_probe_reply")) { $pc.RelayOk = $true }
+                }
+            } catch {}      # Windows reports an ICMP "port unreachable" as an error on the next receive; skip it
+        }
+        if ((-not $pc.DnsOk -or -not $pc.RelayOk) -and (($pc.Sent -eq 1 -and $age -ge 1.5) -or ($pc.Sent -eq 2 -and $age -ge 3))) { Send-PortProbes }
+    }
+    $pending = @($pc.Tcp | Where-Object { $null -eq $_.Ok }).Count
+    if (-not ((($pending -eq 0) -and $pc.DnsOk -and $pc.RelayOk) -or $age -ge 5)) { return }
+    $script:PortTimer.Stop()
+    foreach ($e in $pc.Tcp) {
+        if ($null -eq $e.Ok) { $e.Ok = $false; $e.Why = "TimedOut" }
+        try { $e.C.Close() } catch {}
+    }
+    try { if ($pc.Udp) { $pc.Udp.Close() } } catch {}
+    $script:PortCheck = $null
+    Show-PortResult $pc
+}
+
+$script:PortTimer = New-Object System.Windows.Forms.Timer
+$script:PortTimer.Interval = 200
+$script:PortTimer.Add_Tick({ try { Update-PortCheck } catch { Write-ScopsLog "port check tick failed: $($_.Exception.Message)" } })
+$portBtn.Add_Click({ try { Start-PortCheck } catch { Write-ScopsLog "port check failed to start: $($_.Exception.Message)" } })
+
 try { Start-ScopsDns } catch { Write-ScopsLog "Start-ScopsDns failed: $($_.Exception.Message)" }
+try { Start-PortCheck } catch { Write-ScopsLog "port check failed to start: $($_.Exception.Message)" }
 # V8.20: Application.Run, not ShowDialog. ShowDialog() is modal and returns (ending the whole script) the instant
 # the form becomes invisible for ANY reason, Hide() included - so minimizing to tray (which Hides the form) used to
 # silently end the app without its own cleanup (forwards not removed the normal way, DNS helper not stopped).
